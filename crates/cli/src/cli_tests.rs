@@ -1003,6 +1003,13 @@ mod mcp_login_tests {
             &dir,
             "[[mcp_server]]\nname = \"docs\"\ntransport = \"http\"\nurl = \"https://mcp.example.com\"\nallowed_hosts = [\"mcp.example.com\"]\noauth_authorization_url = \"https://auth.example.com/authorize\"\noauth_token_url = \"https://auth.example.com/token\"\noauth_client_id_env = \"HELIOS_TEST_CLIENT_ID\"\n",
         );
+        let mut servers = load_mcp_config(&denied, &workspace).expect("read login config");
+        let server = &mut servers[0];
+        let first_scope = login_scope(server).expect("login scope");
+        if let agent_mcp::McpTransport::StreamableHttp { url, .. } = &mut server.config.transport {
+            url.push_str("/another-endpoint");
+        }
+        assert_ne!(login_scope(server).as_deref(), Some(first_scope.as_str()));
         let error = mcp_login_with_store("docs", &workspace, &denied, &store).expect_err("host");
         assert!(error.contains("allowed_hosts"), "{error}");
         // With the host allowed, the missing client id variable is reported next.
