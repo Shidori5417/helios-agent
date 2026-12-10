@@ -300,7 +300,7 @@ struct McpRuntime {
     allowed_hosts: Vec<String>,
     network_allowed: bool,
     oauth: Option<agent_mcp::OAuthConfig>,
-    login_required: bool,
+    login_scope: Option<String>,
     advertised: Vec<String>,
     discovered_tools: Vec<agent_mcp::McpTool>,
     client: McpClient<HostAllowlist<PermissionPolicy>>,
@@ -339,8 +339,8 @@ impl RuntimeExecutor {
             let allowed_hosts = server.allowed_hosts.clone();
             let network_allowed = server.network_allowed;
             let oauth = server.oauth.clone();
-            let login_required = server.oauth_login.is_some();
-            let name = server.config.name.clone();
+            let scope = login_scope(&server);
+
             let hook = mcp_child_hook(workspace, network_allowed);
             let policy = HostAllowlist {
                 inner: PermissionPolicy::new(engine),
@@ -353,13 +353,12 @@ impl RuntimeExecutor {
                 allowed_hosts,
                 network_allowed,
                 oauth: oauth.clone(),
-                login_required,
+                login_scope: scope.clone(),
                 client: attach_login(
                     McpClient::new(server.config, policy, 64 * 1024)
                         .with_child_hook(hook)
                         .with_oauth(oauth),
-                    &name,
-                    login_required,
+                    scope.as_deref(),
                 ),
                 advertised,
                 discovered_tools: Vec::new(),
@@ -548,13 +547,13 @@ impl RuntimeExecutor {
             .find(|server| server.name == id)
             .ok_or_else(|| "MCP server is not configured".to_owned())?;
         if let Some(replacement) = replacement {
+            server.login_scope = login_scope(&replacement);
             server.name = replacement.config.name.clone();
             server.enabled = replacement.config.enabled;
             server.config = replacement.config;
             server.allowed_hosts = replacement.allowed_hosts;
             server.network_allowed = replacement.network_allowed;
             server.oauth = replacement.oauth.clone();
-            server.login_required = replacement.oauth_login.is_some();
         }
         let policy = HostAllowlist {
             inner: PermissionPolicy::new(
@@ -567,8 +566,7 @@ impl RuntimeExecutor {
             McpClient::new(server.config.clone(), policy, 64 * 1024)
                 .with_child_hook(mcp_child_hook(&self.workspace, server.network_allowed))
                 .with_oauth(server.oauth.clone()),
-            &server.name,
-            server.login_required,
+            server.login_scope.as_deref(),
         );
         server.discovered = false;
         server.advertised.clear();
@@ -1450,14 +1448,13 @@ fn configured_server_test(section: &str, args: &[String], path: &Path) -> Result
         };
         let cancellation = CancellationToken::default();
         let hook = mcp_child_hook(&workspace, server.network_allowed);
-        let login_required = server.oauth_login.is_some();
-        let name = server.config.name.clone();
+        let scope = login_scope(&server);
+
         let mut client = attach_login(
             McpClient::new(server.config, policy, 64 * 1024)
                 .with_child_hook(hook)
                 .with_oauth(server.oauth.clone()),
-            &name,
-            login_required,
+            scope.as_deref(),
         );
         client
             .initialize(&cancellation)

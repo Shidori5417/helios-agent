@@ -516,7 +516,7 @@ pub(crate) fn runtime_command(command: RuntimeCommand) -> Result<(), String> {
             return println_result(if action == "login" {
                 mcp_login_command(&id, &workspace_root()?, &path)
             } else {
-                mcp_logout_command(&id)
+                mcp_logout_command(&id, &workspace_root()?, &path)
             });
         }
         return runtime_server_array_command(section, &args, &path);
