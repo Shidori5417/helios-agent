@@ -594,25 +594,12 @@ impl ToolRegistry {
             Some(_) => Ok(()),
             None => self.permissions.authorize(metadata.permission_class),
         };
-        let interactive_approval = self
-            .approval
-            .as_ref()
-            .filter(|_| metadata.permission_class != PermissionClass::ReadOnly)
-            .map(|broker| {
-                broker.approve(
-                    metadata.permission_class,
-                    safe_action(name, &args),
-                    cancellation,
-                )
-            })
-            .transpose()?;
-        if let Some(approved) = interactive_approval {
-            if !approved {
-                return Err(ToolError::Approval(format!("{name} requires approval")));
-            }
-        } else if let Err(permission_error) = policy_result {
-            return Err(ToolError::Permission(permission_error));
-        }
+        // The policy decides first. An interactive approval can only add a
+        // prompt on top of what the mode already allows; it must never widen
+        // it (ReadOnly and `/plan` run no write or process tool, and the OS
+        // sandbox is only built for WorkspaceWrite).
+        policy_result.map_err(ToolError::Permission)?;
+        self.approve_call(metadata.permission_class, name, &args, cancellation)?;
         match name {
             "read_file" => self.read_file(args),
             "search_files" => self.search_files(args),
@@ -1088,9 +1075,56 @@ impl ToolRegistry {
         self.os_sandbox.is_some()
     }
 
-    fn child_hook(&self) -> Option<agent_terminal::ChildHook> {
+    /// Kernel restriction for child processes. Plugin subprocesses reuse it so
+    /// they are confined exactly like `shell`/`process` children.
+    pub fn child_hook(&self) -> Option<agent_terminal::ChildHook> {
         let sandbox = self.os_sandbox.clone()?;
         Some(std::sync::Arc::new(move || sandbox.restrict_current()))
+    }
+
+    /// Asks the approval broker (when attached) before a call runs. Every
+    /// class except ReadOnly prompts, built-in or external alike.
+    fn approve_call(
+        &self,
+        class: PermissionClass,
+        name: &str,
+        args: &Value,
+        cancellation: &CancellationToken,
+    ) -> Result<(), ToolError> {
+        let Some(broker) = self
+            .approval
+            .as_ref()
+            .filter(|_| class != PermissionClass::ReadOnly)
+        else {
+            return Ok(());
+        };
+        if broker.approve(class, safe_action(name, args), cancellation)? {
+            Ok(())
+        } else {
+            Err(ToolError::Approval(format!("{name} requires approval")))
+        }
+    }
+
+    /// Permission check plus approval prompt for calls that do not run through
+    /// [`ToolRegistry::execute`] (plugin and MCP tools), so they obey the same
+    /// mode policy and the same `ApprovalBroker` as the built-in tools.
+    ///
+    /// `policy_class` is what the mode must allow (denied before any prompt);
+    /// `prompt_class` is the class shown to the user. They differ for MCP
+    /// tools, whose configured class is only a claim by the server config:
+    /// they are still confirmed like a workspace write.
+    pub fn authorize_external_call(
+        &self,
+        policy_class: PermissionClass,
+        prompt_class: PermissionClass,
+        name: &str,
+        args: &Value,
+        cancellation: &CancellationToken,
+    ) -> Result<(), ToolError> {
+        self.permissions
+            .authorize(policy_class)
+            .map_err(ToolError::Permission)?;
+        self.approve_call(prompt_class, name, args, cancellation)
     }
 
     /// Validates a `web_fetch` request against the allowlist and the mode.
@@ -2165,7 +2199,7 @@ echo 'E   AssertionError: expected 2'\necho '=== 1 failed in 0.1s ==='\nexit 1\n
         let worker_broker = broker.clone();
         let worker_root = root.clone();
         let worker = std::thread::spawn(move || {
-            ToolRegistry::new(&worker_root, PermissionMode::ReadOnly)
+            ToolRegistry::new(&worker_root, PermissionMode::WorkspaceWrite)
                 .expect("registry")
                 .with_approval_broker(worker_broker)
                 .execute(
@@ -2188,6 +2222,107 @@ echo 'E   AssertionError: expected 2'\necho '=== 1 failed in 0.1s ==='\nexit 1\n
         assert!(broker.decide(id, ApprovalDecision::AllowOnce));
         worker.join().expect("worker").expect("approved");
         assert_eq!(fs::read_to_string(file).expect("after approval"), "new");
+    }
+
+    #[test]
+    fn read_only_mode_is_not_widened_by_an_approval_broker() {
+        let root = root("readonly-broker");
+        let file = root.join("file.txt");
+        fs::write(&file, "old").expect("write");
+        let (events, receiver) = mpsc::sync_channel(4);
+        let broker = ApprovalBroker::new(events).with_timeout(Duration::from_millis(10));
+        let registry = ToolRegistry::new(&root, PermissionMode::ReadOnly)
+            .expect("registry")
+            .with_approval_broker(broker);
+        let calls = [
+            (
+                "apply_patch",
+                json!({"path":"file.txt","expected_content":"old","replacement":"new"}),
+            ),
+            (
+                "shell",
+                json!({"program":"touch","args":["pwned.txt"],"cwd":root.display().to_string(),"requires_pty":false}),
+            ),
+            (
+                "process",
+                json!({"program":"touch","args":["pwned.txt"],"cwd":root.display().to_string()}),
+            ),
+        ];
+        for (name, args) in calls {
+            let class = registry.metadata(name).expect("tool").permission_class;
+            let error = registry
+                .execute(name, args, &CancellationToken::default())
+                .expect_err("ReadOnly never runs write/process tools");
+            assert!(
+                matches!(
+                    error,
+                    ToolError::Permission(PermissionError::Denied { class: denied }) if denied == class
+                ),
+                "{name}: {error:?}"
+            );
+        }
+        // Denied before any prompt: the user is never asked to widen the mode.
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(fs::read_to_string(&file).expect("unchanged"), "old");
+        assert!(!root.join("pwned.txt").exists());
+    }
+
+    #[test]
+    fn external_calls_use_the_same_policy_and_broker_as_builtin_tools() {
+        let (events, receiver) = mpsc::sync_channel(4);
+        let broker = ApprovalBroker::new(events).with_timeout(Duration::from_millis(10));
+        let cancellation = CancellationToken::default();
+        let args = json!({"token":"hunter2","x":1});
+
+        // ReadOnly: policy refuses before any prompt, approval cannot widen it.
+        let read_only = ToolRegistry::new(root("external-ro"), PermissionMode::ReadOnly)
+            .expect("registry")
+            .with_approval_broker(broker.clone());
+        assert!(matches!(
+            read_only.authorize_external_call(
+                PermissionClass::Process,
+                PermissionClass::Process,
+                "plugin.p.t",
+                &args,
+                &cancellation,
+            ),
+            Err(ToolError::Permission(PermissionError::Denied { .. }))
+        ));
+        assert!(receiver.try_recv().is_err());
+
+        // WorkspaceWrite: the broker is asked (secrets redacted); a timeout
+        // fails closed like it does for built-in tools.
+        let writable = ToolRegistry::new(root("external-rw"), PermissionMode::WorkspaceWrite)
+            .expect("registry")
+            .with_approval_broker(broker);
+        let result = writable.authorize_external_call(
+            PermissionClass::Process,
+            PermissionClass::Process,
+            "plugin.p.t",
+            &args,
+            &cancellation,
+        );
+        assert!(matches!(result, Err(ToolError::Approval(_))), "{result:?}");
+        let agent_protocol::Event::PermissionRequested(text) = receiver.try_recv().expect("asked")
+        else {
+            panic!("request event")
+        };
+        assert!(
+            text.contains("plugin.p.t") && !text.contains("hunter2"),
+            "{text}"
+        );
+
+        // A read-only class is never prompted, like built-in read-only tools.
+        assert!(writable
+            .authorize_external_call(
+                PermissionClass::ReadOnly,
+                PermissionClass::ReadOnly,
+                "mcp.s.t",
+                &args,
+                &cancellation,
+            )
+            .is_ok());
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

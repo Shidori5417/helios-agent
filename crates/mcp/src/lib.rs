@@ -727,6 +727,11 @@ impl<P: McpPolicy> McpClient<P> {
             }
             match receiver.recv_timeout(wait) {
                 Ok(Ok(value)) => {
+                    // Notifications, server requests and late replies to timed-out
+                    // calls share the pipe; only the reply to this request counts.
+                    if !is_response_to(&value, id) {
+                        continue;
+                    }
                     if value.get("error").is_some() {
                         return Err(McpError::Protocol(value.to_string()));
                     }
@@ -754,6 +759,9 @@ impl<P: McpPolicy> McpClient<P> {
         }
         let client = reqwest::blocking::Client::builder()
             .timeout(self.config.tool_timeout)
+            // A redirect would leave the host allowlist (and carry the bearer token
+            // to an unlisted host), so the server must answer the URL it was given.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| McpError::Protocol(error.to_string()))?;
         let mut request = client
@@ -792,6 +800,11 @@ impl<P: McpPolicy> McpClient<P> {
                 McpError::Protocol(error.to_string())
             }
         })?;
+        if response.status().is_redirection() {
+            return Err(McpError::Protocol(
+                "MCP server answered with a redirect; redirects are not followed".into(),
+            ));
+        }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             // Drop rejected tokens so the next request fetches or asks for a new one.
             if self.oauth.is_some() {
@@ -842,6 +855,19 @@ impl<P> Drop for McpClient<P> {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// True when `value` is the JSON-RPC response carrying `id` (not a notification
+/// or a server-initiated request, which have a `method`).
+fn is_response_to(value: &Value, id: u64) -> bool {
+    if value.get("method").is_some() {
+        return false;
+    }
+    match value.get("id") {
+        Some(Value::Number(number)) => number.as_u64() == Some(id),
+        Some(Value::String(text)) => text.parse::<u64>().ok() == Some(id),
+        _ => false,
     }
 }
 
@@ -1459,6 +1485,88 @@ mod tests {
                 session_id: None,
             },
         }
+    }
+
+    #[test]
+    fn stdio_request_skips_notifications_and_stale_replies() {
+        let (sender, receiver) = mpsc::channel();
+        // A notification, a server request and a late reply to an earlier
+        // (timed-out) call all arrive before the answer to request id 1.
+        for frame in [
+            json!({"jsonrpc":"2.0","method":"notifications/message","params":{}}),
+            json!({"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{}}),
+            json!({"jsonrpc":"2.0","id":99,"result":{"stale":true}}),
+            json!({"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock"}}}),
+        ] {
+            sender.send(Ok(frame)).expect("frame");
+        }
+        let engine =
+            PermissionEngine::new(std::env::temp_dir(), PermissionMode::ReadOnly).expect("engine");
+        let mut client = McpClient::new(
+            McpServerConfig {
+                name: "mock".into(),
+                command: "unused".into(),
+                args: vec![],
+                cwd: None,
+                env_allowlist: vec![],
+                enabled: true,
+                tool_include: vec![],
+                tool_exclude: vec![],
+                startup_timeout: Duration::from_secs(1),
+                tool_timeout: Duration::from_secs(1),
+                permission_class: PermissionClass::ReadOnly,
+                transport: McpTransport::Stdio,
+            },
+            PermissionPolicy::new(engine),
+            4096,
+        );
+        client.stdin = Some(Box::new(Vec::<u8>::new()));
+        client.responses = Some(receiver);
+        let result = client
+            .request("initialize", json!({}), &CancellationToken::default())
+            .expect("reply to id 1");
+        assert_eq!(result["serverInfo"]["name"], "mock");
+        assert!(result.get("stale").is_none());
+    }
+
+    #[test]
+    fn http_transport_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let target = TcpListener::bind(("127.0.0.1", 0)).expect("target");
+        target.set_nonblocking(true).expect("nonblocking");
+        let target_address = target.local_addr().expect("address");
+        let origin = TcpListener::bind(("127.0.0.1", 0)).expect("origin");
+        let origin_address = origin.local_addr().expect("address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = origin.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("header");
+                request.push(byte[0]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_address}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("respond");
+        });
+        let mut client = McpClient::new(
+            http_config(format!("http://{origin_address}")),
+            LocalNetworkPolicy,
+            4096,
+        );
+        let error = client
+            .initialize(&CancellationToken::default())
+            .expect_err("redirects are refused");
+        assert!(error.to_string().contains("redirect"), "{error}");
+        server.join().expect("server");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            target.accept().is_err(),
+            "the redirect target must never be contacted"
+        );
     }
 
     #[test]

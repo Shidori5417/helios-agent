@@ -1032,3 +1032,49 @@ mod mcp_login_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn plugin_and_mcp_calls_go_through_the_approval_broker() {
+    let root = std::env::temp_dir().join(format!("helios-plugin-approval-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let plugin_dir = root.join(".agent/plugins/p");
+    fs::create_dir_all(&plugin_dir).expect("plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        r#"{"schema_version":1,"name":"p","version":"1","capabilities":["tool","tool_process"],"tools":[{"name":"mark","description":"mark","input_schema":{"type":"object"},"command":"touch","args":["ran.txt"],"timeout_ms":2000}]}"#,
+    )
+    .expect("manifest");
+    let config = root.join("config.toml");
+    fs::write(&config, "[plugins]\nenabled = [\"p\"]\n").expect("config");
+    let root = root.canonicalize().expect("canonical");
+    let (events, receiver) = std::sync::mpsc::sync_channel(8);
+    let broker = ApprovalBroker::new(events).with_timeout(Duration::from_millis(10));
+    let builtin = ToolRegistry::new(&root, PermissionMode::WorkspaceWrite)
+        .expect("registry")
+        .with_approval_broker(broker);
+    let mut executor = RuntimeExecutor::new(
+        builtin,
+        Vec::new(),
+        &root,
+        CancellationToken::default(),
+        Vec::new(),
+        Some(config),
+        PermissionMode::WorkspaceWrite,
+    )
+    .expect("runtime");
+    let call = agent_protocol::ToolCall {
+        id: None,
+        name: "plugin.p.mark".into(),
+        arguments: serde_json::json!({}),
+    };
+    // Nobody answers the prompt: the plugin process must not start.
+    let error = executor.execute(&call).expect_err("unapproved plugin call");
+    assert!(error.contains("approval"), "{error}");
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(agent_protocol::Event::PermissionRequested(text)) if text.contains("plugin.p.mark")
+    ));
+    assert!(!plugin_dir.join("ran.txt").exists());
+    let _ = fs::remove_dir_all(root);
+}
