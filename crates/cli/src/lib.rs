@@ -375,8 +375,9 @@ impl RuntimeExecutor {
             .collect();
         let permissions =
             PermissionEngine::new(workspace, permission_mode).map_err(|error| error.to_string())?;
-        let mut plugins =
-            PluginRegistry::discover(plugin_root(workspace)).map_err(|error| error.to_string())?;
+        let mut plugins = PluginRegistry::discover(plugin_root(workspace))
+            .map_err(|error| error.to_string())?
+            .with_child_hook(builtin.child_hook());
         let enabled_plugins = config_path
             .as_deref()
             .and_then(|path| fs::read_to_string(path).ok())
@@ -474,6 +475,29 @@ impl RuntimeExecutor {
             let is_tool = self.plugins.declarative_tools().any(|(plugin, tool)| {
                 plugin.manifest.name == plugin_name && tool.name == tool_name
             });
+            let plugin_args = if is_tool {
+                call.arguments.clone()
+            } else {
+                serde_json::Value::Null
+            };
+            let is_command = self
+                .plugins
+                .declarative_commands()
+                .any(|(plugin, command)| {
+                    plugin.manifest.name == plugin_name && command.name == tool_name
+                });
+            // Only calls that would actually spawn a process are confirmed.
+            if is_tool || is_command {
+                self.builtin
+                    .authorize_external_call(
+                        PermissionClass::Process,
+                        PermissionClass::Process,
+                        &call.name,
+                        &plugin_args,
+                        &self.cancellation,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
             let output = if is_tool {
                 self.plugins.execute_tool(
                     plugin_name,
@@ -518,6 +542,23 @@ impl RuntimeExecutor {
         if needs_discovery {
             self.reload_mcp(server_name)?;
         }
+        let policy_class = self
+            .mcp
+            .iter()
+            .find(|server| server.name == server_name)
+            .map(|server| server.config.permission_class)
+            .ok_or_else(|| "MCP server is not configured".to_owned())?;
+        // The configured class is only the server config's claim; the call is
+        // confirmed like a workspace write, the same broker as built-in tools.
+        self.builtin
+            .authorize_external_call(
+                policy_class,
+                PermissionClass::WorkspaceWrite,
+                &call.name,
+                &call.arguments,
+                &self.cancellation,
+            )
+            .map_err(|error| error.to_string())?;
         let server = self
             .mcp
             .iter_mut()

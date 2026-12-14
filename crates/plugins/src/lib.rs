@@ -1,5 +1,8 @@
 use agent_sandbox::{PermissionClass, PermissionEngine};
-use agent_terminal::{run, CancellationToken, CommandSpec, CommandStatus};
+use agent_terminal::{
+    run_with_hook, CancellationToken, ChildHook, CommandResult, CommandSpec, CommandStatus,
+    TerminalError,
+};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -688,6 +691,9 @@ pub enum PluginError {
 
 pub struct PluginRegistry {
     plugins: Vec<Plugin>,
+    /// Kernel restriction applied in every plugin subprocess (hooks, tools and
+    /// commands), the same one `shell`/`process` children run under.
+    child_hook: Option<ChildHook>,
 }
 
 pub fn default_plugin_root(paths: &agent_paths::AppPaths) -> &Path {
@@ -716,7 +722,25 @@ impl PluginRegistry {
             }
         }
         plugins.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
-        Ok(Self { plugins })
+        Ok(Self {
+            plugins,
+            child_hook: None,
+        })
+    }
+
+    /// Confines every plugin subprocess with `hook` (OS sandbox). Without it
+    /// plugin processes would run outside the sandbox the built-in tools use.
+    pub fn with_child_hook(mut self, hook: Option<ChildHook>) -> Self {
+        self.child_hook = hook;
+        self
+    }
+
+    fn run_child(
+        &self,
+        spec: CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<CommandResult, TerminalError> {
+        run_with_hook(spec, cancellation, self.child_hook.clone())
     }
 
     pub fn plugins(&self) -> &[Plugin] {
@@ -819,7 +843,7 @@ impl PluginRegistry {
             return Err(PluginError::OutsideWorkspace);
         }
         let spill_dir = workspace.join(".agent/hooks-spill");
-        let result = run(
+        let result = self.run_child(
             CommandSpec {
                 program,
                 args: hook.args.clone(),
@@ -953,7 +977,7 @@ impl PluginRegistry {
             serde_json::to_string(input)
                 .map_err(|e| PluginError::InvalidManifest(e.to_string()))?,
         );
-        let result = run(
+        let result = self.run_child(
             CommandSpec {
                 program: spec.command.clone(),
                 args,
@@ -1026,7 +1050,7 @@ impl PluginRegistry {
         if !cwd.starts_with(&root) || !cwd.starts_with(permissions.root()) {
             return Err(PluginError::OutsideWorkspace);
         }
-        let result = run(
+        let result = self.run_child(
             CommandSpec {
                 program: program.clone(),
                 args: args.to_vec(),
@@ -1305,6 +1329,56 @@ mod tests {
         assert_eq!(output.status, HookStatus::Succeeded);
         assert!(output.output.starts_with("tool:"));
         assert!(output.output.contains("\"ok\":true"));
+    }
+
+    /// Plugin hooks, tools and commands must run under the same child hook as
+    /// the built-in `shell`/`process` tools. A hook that refuses to start the
+    /// child proves every plugin process path goes through it.
+    #[cfg(unix)]
+    #[test]
+    fn plugin_processes_run_under_the_child_hook() {
+        let root = root();
+        fs::write(
+            root.join("z/plugin.json"),
+            r#"{"schema_version":1,"name":"zed","version":"1","capabilities":["hook","hook_process","tool","tool_process","command","command_process"],"hooks":[{"event":"Stop","timeout_ms":500,"policy":"FailClosed","command":"printf","args":["hook-ok"]}],"tools":[{"name":"echo","description":"echo","input_schema":{"type":"object"},"command":"printf","args":["tool:"],"timeout_ms":500}],"commands":[{"name":"say","description":"say","argv":["printf","cmd-ok"],"timeout_ms":500}]}"#,
+        )
+        .expect("manifest");
+        let deny: ChildHook =
+            std::sync::Arc::new(|| Err(std::io::ErrorKind::PermissionDenied.into()));
+        let permissions =
+            PermissionEngine::new(&root, PermissionMode::WorkspaceWrite).expect("permissions");
+        let cancellation = CancellationToken::default();
+        let json = serde_json::json!({});
+        let calls = |registry: &PluginRegistry| {
+            (
+                registry.execute_hook(
+                    "zed",
+                    HookEvent::Stop,
+                    &root,
+                    &permissions,
+                    &cancellation,
+                    64,
+                ),
+                registry.execute_tool("zed", "echo", &json, &root, &permissions, &cancellation, 64),
+                registry.execute_command("zed", "say", &root, &permissions, &cancellation, 64),
+            )
+        };
+
+        let mut open = PluginRegistry::discover(&root).expect("registry");
+        open.enable("zed").expect("enable");
+        let (hook, tool, command) = calls(&open);
+        assert_eq!(hook.expect("hook").status, HookStatus::Succeeded);
+        assert_eq!(tool.expect("tool").status, HookStatus::Succeeded);
+        assert_eq!(command.expect("command").status, HookStatus::Succeeded);
+
+        let mut confined = PluginRegistry::discover(&root)
+            .expect("registry")
+            .with_child_hook(Some(deny));
+        confined.enable("zed").expect("enable");
+        let (hook, tool, command) = calls(&confined);
+        assert!(matches!(hook, Err(PluginError::HookFailedClosed(_))));
+        assert!(matches!(tool, Err(PluginError::HookFailedClosed(_))));
+        assert!(matches!(command, Err(PluginError::HookFailedClosed(_))));
     }
 
     #[test]

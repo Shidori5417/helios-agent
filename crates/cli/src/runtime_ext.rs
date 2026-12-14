@@ -184,6 +184,7 @@ pub(crate) fn load_runtime_hooks(
     }
     let mut registry =
         PluginRegistry::discover(&plugins_root).map_err(|error| error.to_string())?;
+    registry = registry.with_child_hook(plugin_child_hook(workspace, permission_mode));
     let enabled = config_path
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|content| content.parse::<toml::Value>().ok())
@@ -216,6 +217,17 @@ pub(crate) fn load_runtime_hooks(
         permissions,
         cancellation,
     })))
+}
+
+/// Landlock/seccomp child hook for plugin subprocesses, built exactly like the
+/// one `shell`/`process` children run under (None off Linux or when disabled).
+pub(crate) fn plugin_child_hook(
+    workspace: &Path,
+    mode: PermissionMode,
+) -> Option<agent_terminal::ChildHook> {
+    ToolRegistry::new(workspace, mode)
+        .ok()
+        .and_then(|registry| registry.child_hook())
 }
 
 pub(crate) fn plugin_root(workspace: &Path) -> PathBuf {
@@ -962,6 +974,10 @@ pub(crate) fn runtime_extensions_command(
             let mut registry =
                 PluginRegistry::discover(plugin_root(&workspace)).map_err(|e| e.to_string())?;
             let enabled = enabled_plugin_names(path)?;
+            registry = registry.with_child_hook(plugin_child_hook(
+                &workspace,
+                load_runtime_policy(path)?.mode,
+            ));
             for id in &enabled {
                 registry.enable(id).map_err(|e| e.to_string())?;
             }
