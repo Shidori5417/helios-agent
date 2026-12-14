@@ -1159,7 +1159,7 @@ impl ModelProvider for GeminiProvider {
         let response = self
             .client
             .post(&self.endpoint)
-            .query(&[("key", &self.api_key)])
+            .header("x-goog-api-key", &self.api_key)
             .json(&self.request_body(&request))
             .send()
             .map_err(|_| request_error())?;
@@ -1189,7 +1189,7 @@ impl ModelProvider for GeminiProvider {
             self.client
                 .post(endpoint)
                 .query(&[("alt", "sse")])
-                .query(&[("key", &self.api_key)])
+                .header("x-goog-api-key", &self.api_key)
                 .json(&body),
             sink,
             parse_gemini_stream,
@@ -1589,10 +1589,14 @@ mod tests {
     }
 
     #[test]
-    fn gemini_maps_query_auth_and_function_call() {
+    fn gemini_sends_key_in_header_and_maps_function_call() {
         let body = r#"{"candidates":[{"content":{"parts":[{"text":"ok"},{"functionCall":{"name":"read_file","args":{"path":"README.md"}}}]}}]}"#;
         let endpoint = request_for(body, |request| {
-            assert!(request.contains("key=gemini-key"));
+            // The key must not travel in the URL (logs, proxies, error messages).
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: gemini-key"));
+            assert!(!request.lines().next().unwrap_or_default().contains("key="));
             assert!(request.contains("gemini-test:generateContent"));
         });
         let mut provider = GeminiProvider::with_credentials("gemini-test", "gemini-key", endpoint);
